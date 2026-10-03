@@ -1,0 +1,19 @@
+{
+  "name": "@app/jobs",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
+  "dependencies": {
+    "@app/config": "*",
+    "bullmq": "^5.81.5",
+    "ioredis": "^5.11.1"
+  }
+}

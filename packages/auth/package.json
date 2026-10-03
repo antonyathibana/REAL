@@ -1,0 +1,20 @@
+{
+  "name": "@app/auth",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts",
+    "./rbac": "./src/rbac.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
+  "dependencies": {
+    "@app/types": "*",
+    "@node-rs/argon2": "^2.0.2",
+    "jose": "^6.1.0"
+  }
+}

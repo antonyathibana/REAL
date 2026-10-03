@@ -1,0 +1,160 @@
+@import 'tailwindcss';
+
+/*
+ * Design tokens.
+ *
+ * Colour values are NOT defined here: the root layout injects them as CSS
+ * custom properties from packages/config/src/brand.ts, so re-branding is a
+ * change to that one file. This stylesheet only maps those variables onto
+ * Tailwind's theme and defines component-level primitives.
+ */
+
+@custom-variant dark (&:where([data-theme='dark'], [data-theme='dark'] *));
+
+@theme inline {
+  --color-bg: var(--bg);
+  --color-surface: var(--surface);
+  --color-muted: var(--surface-muted);
+  --color-border: var(--border);
+  --color-fg: var(--text);
+  --color-fg-muted: var(--text-muted);
+  --color-primary: var(--primary);
+  --color-primary-hover: var(--primary-hover);
+  --color-primary-soft: var(--primary-soft);
+  --color-accent: var(--accent);
+  --color-accent-soft: var(--accent-soft);
+  --color-danger: var(--danger);
+  --color-danger-soft: var(--danger-soft);
+  --color-success: var(--success);
+  --color-warning: var(--warning);
+  --color-chart: var(--chart-1);
+
+  /*
+   * As text, the brand and danger colours use their per-theme variants so
+   * they stay readable on both light and dark surfaces. Fills (bg-primary,
+   * bg-accent, bg-danger) keep the single value above, which carries white text.
+   */
+  --text-color-primary: var(--primary-text);
+  --text-color-accent: var(--accent-text);
+  --text-color-danger: var(--danger-text);
+
+  --font-sans: var(--font-ui), ui-sans-serif, system-ui, -apple-system, 'Noto Sans', 'Noto Sans Devanagari', sans-serif;
+  --font-display: var(--font-editorial), 'Iowan Old Style', Georgia, 'Noto Serif', serif;
+
+  --radius-card: 16px;
+  --shadow-pop: 0 12px 40px -12px rgb(0 0 0 / 0.28), 0 2px 6px rgb(0 0 0 / 0.08);
+
+  --animate-fade-in: fade-in 160ms ease-out;
+  --animate-pop-in: pop-in 180ms cubic-bezier(0.2, 0.9, 0.3, 1.2);
+  --animate-slide-up: slide-up 220ms cubic-bezier(0.2, 0.8, 0.2, 1);
+  --animate-shimmer: shimmer 1.6s linear infinite;
+
+  @keyframes fade-in {
+    from { opacity: 0; }
+    to { opacity: 1; }
+  }
+  @keyframes pop-in {
+    from { opacity: 0; transform: scale(0.96); }
+    to { opacity: 1; transform: scale(1); }
+  }
+  @keyframes slide-up {
+    from { opacity: 0; transform: translateY(12px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
+  @keyframes shimmer {
+    from { background-position: 200% 0; }
+    to { background-position: -200% 0; }
+  }
+}
+
+@layer base {
+  html {
+    color-scheme: light;
+    -webkit-text-size-adjust: 100%;
+    scrollbar-gutter: stable;
+  }
+  html[data-theme='dark'] {
+    color-scheme: dark;
+  }
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--font-sans);
+    font-feature-settings: 'cv11', 'ss01';
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+  /* A single, consistent, clearly visible keyboard focus ring. */
+  :focus-visible {
+    outline: 2px solid var(--primary);
+    outline-offset: 2px;
+    border-radius: 6px;
+  }
+  ::selection {
+    background: color-mix(in srgb, var(--primary) 28%, transparent);
+  }
+  button,
+  [role='button'] {
+    cursor: pointer;
+  }
+  button:disabled {
+    cursor: not-allowed;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    *,
+    *::before,
+    *::after {
+      animation-duration: 1ms !important;
+      transition-duration: 1ms !important;
+      scroll-behavior: auto !important;
+    }
+  }
+}
+
+@layer components {
+  /* Keyboard users can jump past the navigation; invisible until focused. */
+  .skip-link {
+    position: fixed;
+    left: 12px;
+    top: -64px;
+    z-index: 100;
+    padding: 10px 16px;
+    border-radius: 999px;
+    background: var(--primary);
+    color: #fff;
+    font-weight: 600;
+    transition: top 120ms ease-out;
+  }
+  .skip-link:focus {
+    top: 12px;
+  }
+  .skeleton {
+    border-radius: 8px;
+    background: linear-gradient(90deg, var(--surface-muted) 25%, var(--border) 37%, var(--surface-muted) 63%);
+    background-size: 400% 100%;
+    animation: var(--animate-shimmer);
+  }
+  /* Marigold -> magenta ring around avatars with an unseen story. */
+  .story-ring {
+    background: conic-gradient(from 210deg, #f6a623, var(--primary), #c2185b, #f6a623);
+  }
+  .story-ring-seen {
+    background: var(--border);
+  }
+  .scrollbar-none {
+    scrollbar-width: none;
+  }
+  .scrollbar-none::-webkit-scrollbar {
+    display: none;
+  }
+  /* The landing page's woven "confluence" backdrop. */
+  .weave {
+    background-image:
+      radial-gradient(circle at 12% 18%, color-mix(in srgb, var(--primary) 16%, transparent), transparent 42%),
+      radial-gradient(circle at 88% 8%, color-mix(in srgb, var(--accent) 16%, transparent), transparent 40%),
+      radial-gradient(circle at 70% 90%, color-mix(in srgb, #c2185b 10%, transparent), transparent 45%);
+  }
+  .safe-bottom {
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+  }
+}

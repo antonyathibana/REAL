@@ -1,0 +1,8 @@
+{
+  // Type-check the source only. `next build` additionally checks the route
+  // types it generates into the build directory; leaving those out here keeps
+  // `npm run typecheck` independent of whether (and when) a build last ran.
+  "extends": "./tsconfig.json",
+  "compilerOptions": { "incremental": false, "plugins": [] },
+  "include": ["next-env.d.ts", "src/**/*.ts", "src/**/*.tsx"]
+}

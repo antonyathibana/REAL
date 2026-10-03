@@ -1,0 +1,155 @@
+# REAL — production topology for a single host or a small cluster.
+#
+#   internet -> proxy (nginx, TLS) -+-> web     (Next.js, server-rendered pages)
+#                                   +-> api     (REST + WebSocket)
+#                                       worker  (background jobs; no inbound traffic)
+#
+# PostgreSQL, Redis and object storage are EXTERNAL managed services: put
+# their connection details in `.env.production` (see .env.production.example).
+# For a self-contained single server, add `--profile selfhosted` to also run
+# PostgreSQL, Redis and ClamAV here — and then own their backups yourself.
+#
+#   docker compose -f docker-compose.prod.yml --env-file .env.production build
+#   docker compose -f docker-compose.prod.yml --env-file .env.production run --rm migrate
+#   docker compose -f docker-compose.prod.yml --env-file .env.production up -d
+#
+# NOTE: these images and this file have not been built or run on the machine
+# they were written on (it has no Docker). Build and smoke-test them in a
+# staging environment before production; docs/deployment/README.md lists the checks.
+
+x-app-env: &app-env
+  env_file: .env.production
+  restart: unless-stopped
+  logging:
+    driver: json-file
+    options: { max-size: '20m', max-file: '5' }
+
+services:
+  # One-off: apply database migrations, then exit. Run it before every deploy.
+  migrate:
+    image: ${REGISTRY:-real}/api:${RELEASE_VERSION:-latest}
+    build: { context: ., dockerfile: Dockerfile.api }
+    env_file: .env.production
+    restart: 'no'
+    profiles: [tools]
+    command: ['./node_modules/.bin/prisma', 'migrate', 'deploy', '--schema', 'packages/database/prisma/schema.prisma']
+
+  api:
+    <<: *app-env
+    image: ${REGISTRY:-real}/api:${RELEASE_VERSION:-latest}
+    build: { context: ., dockerfile: Dockerfile.api }
+    expose: ['4000']
+    read_only: true
+    tmpfs: ['/tmp']
+    security_opt: ['no-new-privileges:true']
+    cap_drop: [ALL]
+    deploy:
+      replicas: 2
+    stop_grace_period: 20s
+    healthcheck:
+      test: ['CMD', 'node', '-e', "fetch('http://127.0.0.1:4000/ready').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      start_period: 20s
+      retries: 4
+
+  worker:
+    <<: *app-env
+    image: ${REGISTRY:-real}/worker:${RELEASE_VERSION:-latest}
+    build: { context: ., dockerfile: Dockerfile.worker }
+    environment:
+      WORKER_PORT: 4001
+    read_only: true
+    # Media is transcoded in a scratch directory; size it for your largest upload.
+    tmpfs: ['/tmp:size=2g']
+    security_opt: ['no-new-privileges:true']
+    cap_drop: [ALL]
+    # In-flight jobs are allowed to finish; an unfinished job is retried by the queue.
+    stop_grace_period: 60s
+    healthcheck:
+      test: ['CMD', 'node', '-e', "fetch('http://127.0.0.1:4001/ready').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      start_period: 30s
+      retries: 3
+
+  web:
+    <<: *app-env
+    image: ${REGISTRY:-real}/web:${RELEASE_VERSION:-latest}
+    build:
+      context: .
+      dockerfile: Dockerfile.web
+      # NEXT_PUBLIC_* values are compiled into the browser bundle, so the web
+      # image is specific to one deployment's public URLs.
+      args:
+        INTERNAL_API_URL: http://api:4000
+        NEXT_PUBLIC_APP_URL: ${NEXT_PUBLIC_APP_URL:?set in .env.production}
+        NEXT_PUBLIC_WS_URL: ${NEXT_PUBLIC_WS_URL:?set in .env.production}
+        NEXT_PUBLIC_VAPID_PUBLIC_KEY: ${NEXT_PUBLIC_VAPID_PUBLIC_KEY:-}
+        NEXT_PUBLIC_MEDIA_ORIGINS: ${NEXT_PUBLIC_MEDIA_ORIGINS:?set in .env.production}
+    environment:
+      PORT: 3000
+      HOSTNAME: 0.0.0.0
+    expose: ['3000']
+    read_only: true
+    tmpfs: ['/tmp', '/app/apps/web/.next/cache']
+    security_opt: ['no-new-privileges:true']
+    cap_drop: [ALL]
+    depends_on:
+      api: { condition: service_healthy }
+    healthcheck:
+      test: ['CMD', 'node', '-e', "fetch('http://127.0.0.1:3000/login').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
+      retries: 3
+
+  proxy:
+    image: nginx:1.27-alpine
+    restart: unless-stopped
+    ports: ['80:80', '443:443']
+    volumes:
+      - ./deploy/nginx/real.conf:/etc/nginx/templates/default.conf.template:ro
+      # Provide the certificate for SERVER_NAME (e.g. from Let's Encrypt / certbot).
+      - ${TLS_CERT_DIR:?directory holding fullchain.pem and privkey.pem}:/etc/nginx/tls:ro
+    environment:
+      SERVER_NAME: ${SERVER_NAME:?the public host name, e.g. real.example}
+    depends_on: [web, api]
+    logging:
+      driver: json-file
+      options: { max-size: '50m', max-file: '5' }
+
+  # ---- optional: run the data services on this host -------------------------
+  postgres:
+    image: postgres:16-alpine
+    profiles: [selfhosted]
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: real
+      POSTGRES_USER: real_app
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?required with --profile selfhosted}
+    volumes: ['postgres_data:/var/lib/postgresql/data']
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U real_app -d real']
+      interval: 10s
+      timeout: 3s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    profiles: [selfhosted]
+    restart: unless-stopped
+    # Persistence on, and never evict: the job queues live here.
+    command: ['redis-server', '--appendonly', 'yes', '--maxmemory-policy', 'noeviction', '--requirepass', '${REDIS_PASSWORD:?required with --profile selfhosted}']
+    volumes: ['redis_data:/data']
+
+  clamav:
+    image: clamav/clamav:stable
+    profiles: [selfhosted, scanning]
+    restart: unless-stopped
+    volumes: ['clamav_data:/var/lib/clamav']
+
+volumes:
+  postgres_data:
+  redis_data:
+  clamav_data:

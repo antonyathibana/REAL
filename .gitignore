@@ -1,0 +1,36 @@
+# dependencies
+node_modules
+
+# build output (.next-* covers builds made into another directory with NEXT_DIST_DIR)
+dist
+.next
+.next-*
+out
+*.tsbuildinfo
+next-env.d.ts
+
+# environment — never commit real secrets
+.env
+.env.local
+.env.*.local
+.env.production
+.env.test
+
+# local service data (native dev: redis / minio)
+.data
+
+# tests
+coverage
+playwright-report
+test-results
+.playwright
+
+# logs / OS
+*.log
+.DS_Store
+
+# brand assets (large binaries — store in LFS or external CDN if needed)
+assets/brand
+
+# archive of the pre-existing scaffold
+.backup

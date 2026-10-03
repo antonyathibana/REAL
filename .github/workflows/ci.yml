@@ -1,0 +1,100 @@
+# Continuous integration: the same checks as `docs/testing.md`, on every push
+# and pull request. Nothing here deploys anything.
+#
+# NOTE: written alongside the code but not yet executed on a GitHub runner —
+# expect to adjust it on first use (the repository had no git history when it
+# was added).
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  # Throwaway values for the CI services below. Not secrets.
+  DATABASE_URL: postgresql://real:real_ci_password@localhost:5432/real_dev?schema=public
+  REDIS_URL: redis://localhost:6379
+  STORAGE_ENDPOINT: http://localhost:9000
+  STORAGE_FORCE_PATH_STYLE: 'true'
+  STORAGE_ACCESS_KEY: real-ci-access
+  STORAGE_SECRET_KEY: real-ci-secret-key
+  CDN_URL: http://localhost:9000/real-media
+
+jobs:
+  check:
+    name: Typecheck, unit tests and builds
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm }
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run test:unit
+      - run: npm run build
+      - name: API reference is up to date
+        run: npm run docs:api && git diff --exit-code docs/api
+      - name: No trace of previous product names
+        # The pattern is assembled from pieces so this file does not match itself.
+        run: |
+          pattern="$(printf '%s%s|%s%s' san gam social x)"
+          ! grep -rIil -E "$pattern" . --exclude-dir=node_modules --exclude-dir=.git --exclude-dir=.next
+      - name: Production dependencies have no known vulnerabilities
+        run: npm audit --omit=dev --audit-level=high
+
+  integration:
+    name: Integration and end-to-end tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env: { POSTGRES_USER: real, POSTGRES_PASSWORD: real_ci_password, POSTGRES_DB: real_dev }
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U real" --health-interval 5s --health-timeout 3s --health-retries 20
+      redis:
+        image: redis:7-alpine
+        ports: ['6379:6379']
+        options: >-
+          --health-cmd "redis-cli ping" --health-interval 5s --health-timeout 3s --health-retries 20
+      minio:
+        image: bitnami/minio:latest
+        env: { MINIO_ROOT_USER: real-ci-access, MINIO_ROOT_PASSWORD: real-ci-secret-key }
+        ports: ['9000:9000']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm }
+      - name: Install ffmpeg (video processing)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+      - run: npm ci
+      - name: Create a .env with generated secrets
+        run: node scripts/setup.mjs --env-only
+      - name: Create the test databases
+        run: |
+          for db in real_test real_e2e; do
+            PGPASSWORD=real_ci_password psql -h localhost -U real -d real_dev -c "CREATE DATABASE $db"
+          done
+      - run: npm run db:migrate
+      - run: npm run test:integration
+      - run: npx playwright install --with-deps chromium
+      - run: npm run test:e2e
+        env: { CI: 'true' }
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: playwright-results
+          path: |
+            test-results
+            playwright-report
+          retention-days: 7

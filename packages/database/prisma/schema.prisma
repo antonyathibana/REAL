@@ -1,0 +1,1946 @@
+// REAL relational schema.
+//
+// Conventions
+//   * Tables and columns are snake_case in PostgreSQL (@@map / @map).
+//   * Primary keys are UUIDv7 (time-ordered), which keeps btree inserts local
+//     and makes (created_at, id) keyset pagination stable.
+//   * User-generated content is soft-deleted (deleted_at); join rows are
+//     hard-deleted. Retention jobs purge soft-deleted rows later.
+//   * `search_vector` columns are maintained by triggers defined in the
+//     migration SQL (Prisma cannot express them) and indexed with GIN.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ============================================================================
+// Enums
+// ============================================================================
+
+enum AccountType {
+  PERSONAL
+  CREATOR
+  BUSINESS
+  ORGANIZATION
+}
+
+enum UserStatus {
+  ACTIVE
+  SUSPENDED
+  BANNED
+  DEACTIVATED
+  PENDING_DELETION
+}
+
+enum AuthTokenType {
+  EMAIL_VERIFY
+  PASSWORD_RESET
+  PHONE_OTP
+  ACCOUNT_RECOVERY
+}
+
+enum VerificationType {
+  IDENTITY
+  BUSINESS
+  CREATOR
+}
+
+enum VerificationStatus {
+  NOT_STARTED
+  PENDING
+  VERIFIED
+  FAILED
+  EXPIRED
+  RETRY_REQUIRED
+}
+
+enum VerificationAttemptStatus {
+  CREATED
+  REDIRECTED
+  COMPLETED
+  FAILED
+  EXPIRED
+  CANCELLED
+}
+
+enum ConsentPurpose {
+  TERMS_OF_SERVICE
+  PRIVACY_POLICY
+  IDENTITY_VERIFICATION
+  MARKETING
+}
+
+enum AudienceSetting {
+  EVERYONE
+  FOLLOWERS
+  NOBODY
+}
+
+enum FollowRequestStatus {
+  PENDING
+  ACCEPTED
+  REJECTED
+}
+
+enum PostVisibility {
+  PUBLIC
+  FOLLOWERS
+  ONLY_ME
+}
+
+enum PostType {
+  TEXT
+  IMAGE
+  VIDEO
+  REEL
+  LINK
+  POLL
+}
+
+enum ContentStatus {
+  ACTIVE
+  /// Waiting for media to finish processing.
+  PROCESSING
+  /// Held by automated checks or mass reports until a human reviews it.
+  HELD
+  /// Taken down by moderation.
+  REMOVED
+}
+
+enum MediaKind {
+  IMAGE
+  VIDEO
+  GIF
+  AUDIO
+  FILE
+}
+
+enum MediaPurpose {
+  POST
+  STORY
+  MESSAGE
+  AVATAR
+  COVER
+}
+
+enum MediaStatus {
+  PENDING_UPLOAD
+  UPLOADED
+  PROCESSING
+  READY
+  FAILED
+  REJECTED
+}
+
+enum ScanStatus {
+  PENDING
+  CLEAN
+  INFECTED
+  SKIPPED
+}
+
+enum ReactionType {
+  LOVE
+  LAUGH
+  WOW
+  SAD
+  ANGRY
+  CLAP
+}
+
+enum HideReason {
+  HIDDEN
+  NOT_INTERESTED
+}
+
+enum StoryType {
+  IMAGE
+  VIDEO
+  TEXT
+}
+
+enum ConversationType {
+  DIRECT
+  GROUP
+}
+
+enum MemberRole {
+  OWNER
+  ADMIN
+  MEMBER
+}
+
+enum MemberStatus {
+  ACTIVE
+  REQUEST
+  DECLINED
+  LEFT
+  REMOVED
+}
+
+enum MessageType {
+  TEXT
+  IMAGE
+  VIDEO
+  FILE
+  VOICE
+  SYSTEM
+  STORY_REPLY
+}
+
+enum NotificationType {
+  LIKE
+  REACTION
+  COMMENT
+  REPLY
+  COMMENT_LIKE
+  FOLLOW
+  FOLLOW_REQUEST
+  FOLLOW_ACCEPTED
+  MENTION
+  REPOST
+  QUOTE
+  MESSAGE
+  STORY_REACTION
+  VERIFICATION
+  MODERATION
+  SYSTEM
+}
+
+enum ReportTargetType {
+  POST
+  COMMENT
+  ACCOUNT
+  MESSAGE
+  VIDEO
+  PROFILE
+}
+
+enum ReportReason {
+  SPAM
+  HARASSMENT
+  HATE
+  VIOLENCE
+  SEXUAL_CONTENT
+  IMPERSONATION
+  FRAUD
+  MISINFORMATION
+  COPYRIGHT
+  OTHER
+}
+
+enum ReportStatus {
+  OPEN
+  IN_REVIEW
+  RESOLVED
+  DISMISSED
+}
+
+enum CaseStatus {
+  QUEUED
+  IN_REVIEW
+  RESOLVED
+  DISMISSED
+}
+
+enum CaseSource {
+  USER_REPORT
+  AUTOMATED
+}
+
+enum CaseDecision {
+  VIOLATION
+  NO_VIOLATION
+}
+
+enum ModerationActionType {
+  NO_ACTION
+  WARNING
+  CONTENT_REMOVAL
+  COMMENT_RESTRICTION
+  ACCOUNT_RESTRICTION
+  TEMPORARY_SUSPENSION
+  PERMANENT_SUSPENSION
+  USER_BAN
+  CONTENT_RESTORED
+  SUSPENSION_LIFTED
+}
+
+enum SuspensionType {
+  TEMPORARY
+  PERMANENT
+  BAN
+}
+
+enum RestrictionType {
+  COMMENT
+  ACCOUNT
+}
+
+enum RuleType {
+  KEYWORD
+  REGEX
+  LINK_LIMIT
+  MENTION_LIMIT
+  HASHTAG_LIMIT
+  DUPLICATE_CONTENT
+  NEW_ACCOUNT_LINK
+}
+
+enum RuleAction {
+  FLAG
+  HOLD
+  REJECT
+}
+
+enum AdminRole {
+  SUPER_ADMIN
+  ADMIN
+  MODERATOR
+  SUPPORT
+  ANALYST
+}
+
+enum AuditActorType {
+  USER
+  ADMIN
+  SYSTEM
+  PROVIDER
+}
+
+enum ExportStatus {
+  PENDING
+  PROCESSING
+  READY
+  FAILED
+  EXPIRED
+}
+
+enum CollegeStatus {
+  ACTIVE
+  INACTIVE
+}
+
+/// A member's role inside their college. Assigned by the server only: no
+/// request body is ever allowed to carry it.
+enum CollegeRole {
+  STUDENT
+  MODERATOR
+  COLLEGE_ADMIN
+}
+
+/// What a community is about. Drives the label on its card.
+enum CommunityCategory {
+  ACADEMICS
+  CAREERS
+  CLUBS
+  EVENTS
+  SPORTS
+  TECH
+  ARTS
+  GENERAL
+}
+
+/// A student's standing inside one community. Separate from CollegeRole: a
+/// student can moderate a community without being a college moderator.
+enum CommunityRole {
+  MEMBER
+  MODERATOR
+  OWNER
+}
+
+// ============================================================================
+// Accounts & authentication
+// ============================================================================
+
+/// Credentials and account state only. Everything public lives in UserProfile.
+model User {
+  id                  String      @id @default(uuid(7)) @db.Uuid
+  /// Always stored lower-cased.
+  email               String?     @unique
+  /// E.164, e.g. +919812345678.
+  phone               String?     @unique
+  /// Always stored lower-cased; [a-z0-9_]{3,24}.
+  username            String      @unique
+  passwordHash        String?     @map("password_hash")
+  /// Google subject identifier when the account is linked to Google sign-in.
+  googleSub           String?     @unique @map("google_sub")
+  status              UserStatus  @default(ACTIVE)
+  accountType         AccountType @default(PERSONAL) @map("account_type")
+  emailVerifiedAt     DateTime?   @map("email_verified_at")
+  phoneVerifiedAt     DateTime?   @map("phone_verified_at")
+  failedLoginCount    Int         @default(0) @map("failed_login_count")
+  lockCount           Int         @default(0) @map("lock_count")
+  lockedUntil         DateTime?   @map("locked_until")
+  lastLoginAt         DateTime?   @map("last_login_at")
+  lastActiveAt        DateTime?   @map("last_active_at")
+  /// When set, a worker purges the account after this instant.
+  deletionScheduledAt DateTime?   @map("deletion_scheduled_at")
+  createdAt           DateTime    @default(now()) @map("created_at")
+  updatedAt           DateTime    @updatedAt @map("updated_at")
+  deletedAt           DateTime?   @map("deleted_at")
+
+  profile  UserProfile?
+  settings UserSetting?
+  privacy  UserPrivacy?
+  admin    AdminUser?   @relation("AdminAccount")
+  /// The one college this account was verified into. Null only for accounts
+  /// that were not created through college-email sign-up (staff, seed data).
+  membership CollegeMembership?
+
+  communitiesCreated   Community[]       @relation("CommunityCreator")
+  communityMemberships CommunityMember[]
+
+  sessions      UserSession[]
+  devices       UserDevice[]
+  loginEvents   LoginEvent[]
+  authTokens    AuthToken[]
+  consents      ConsentRecord[]
+  exports       DataExportRequest[]
+  identityLink  VerificationIdentityLink?
+  verifications UserVerification[]
+  attempts      VerificationAttempt[]
+  verifAudits   VerificationAudit[]
+
+  followers        Follow[]        @relation("FollowTarget")
+  following        Follow[]        @relation("FollowSource")
+  requestsSent     FollowRequest[] @relation("RequestSource")
+  requestsReceived FollowRequest[] @relation("RequestTarget")
+  blocksMade       Block[]         @relation("BlockSource")
+  blocksReceived   Block[]         @relation("BlockTarget")
+  mutesMade        Mute[]          @relation("MuteSource")
+  mutesReceived    Mute[]          @relation("MuteTarget")
+  restrictsMade    Restrict[]      @relation("RestrictSource")
+  restrictsRecv    Restrict[]      @relation("RestrictTarget")
+  hashtagFollows   HashtagFollow[]
+  affinityOut      UserAffinity[]  @relation("AffinityViewer")
+  affinityIn       UserAffinity[]  @relation("AffinityAuthor")
+  interests        UserInterest[]
+
+  media           MediaAsset[]
+  posts           Post[]
+  postMentions    PostMention[]
+  postLikes       PostLike[]
+  postReactions   PostReaction[]
+  postHides       PostHide[]
+  pollVotes       PollVote[]
+  comments        Comment[]
+  commentLikes    CommentLike[]
+  reposts         Repost[]
+  bookmarks       Bookmark[]
+  collections     BookmarkCollection[]
+  stories         Story[]
+  storyViews      StoryView[]
+  storyReactions  StoryReaction[]
+  storyHiddenFrom StoryHiddenUser[]    @relation("StoryOwner")
+  storyHiddenBy   StoryHiddenUser[]    @relation("StoryHidden")
+
+  conversationsCreated Conversation[]
+  memberships          ConversationMember[]
+  messages             Message[]
+  messageReactions     MessageReaction[]
+  messageReads         MessageRead[]
+
+  notifications      Notification[] @relation("NotificationRecipient")
+  notificationsActed Notification[] @relation("NotificationActor")
+
+  reportsFiled    Report[]           @relation("ReportReporter")
+  reportsAgainst  Report[]           @relation("ReportTargetUser")
+  casesAgainst    ModerationCase[]   @relation("CaseTargetUser")
+  actionsAgainst  ModerationAction[] @relation("ActionTargetUser")
+  suspensions     Suspension[]
+  restrictions    UserRestriction[]
+
+  @@index([status])
+  @@index([createdAt])
+  @@index([deletionScheduledAt])
+  @@index([username(ops: raw("gin_trgm_ops"))], type: Gin, map: "users_username_trgm_idx")
+  @@map("users")
+}
+
+model UserProfile {
+  userId             String   @id @map("user_id") @db.Uuid
+  displayName        String   @map("display_name")
+  bio                String   @default("")
+  website            String?
+  location           String?
+  avatarMediaId      String?  @unique @map("avatar_media_id") @db.Uuid
+  coverMediaId       String?  @unique @map("cover_media_id") @db.Uuid
+  /// Category shown on creator / business profiles, e.g. "Photographer".
+  category           String?
+  /// Public contact email for business / organisation accounts.
+  contactEmail       String?  @map("contact_email")
+  followersCount     Int      @default(0) @map("followers_count")
+  followingCount     Int      @default(0) @map("following_count")
+  postCount          Int      @default(0) @map("post_count")
+  /// Denormalised badges, derived from user_verification. Public-safe booleans.
+  isIdentityVerified Boolean  @default(false) @map("is_identity_verified")
+  isOfficial         Boolean  @default(false) @map("is_official")
+  isCreatorVerified  Boolean  @default(false) @map("is_creator_verified")
+  createdAt          DateTime @default(now()) @map("created_at")
+  updatedAt          DateTime @updatedAt @map("updated_at")
+
+  searchVector Unsupported("tsvector")? @map("search_vector")
+
+  user   User        @relation(fields: [userId], references: [id], onDelete: Cascade)
+  avatar MediaAsset? @relation("ProfileAvatar", fields: [avatarMediaId], references: [id], onDelete: SetNull)
+  cover  MediaAsset? @relation("ProfileCover", fields: [coverMediaId], references: [id], onDelete: SetNull)
+
+  @@index([followersCount(sort: Desc)])
+  @@index([searchVector], type: Gin, map: "user_profiles_search_idx")
+  @@index([displayName(ops: raw("gin_trgm_ops"))], type: Gin, map: "user_profiles_display_name_trgm_idx")
+  @@map("user_profiles")
+}
+
+model UserSetting {
+  userId               String   @id @map("user_id") @db.Uuid
+  language             String   @default("en")
+  theme                String   @default("system")
+  autoplayVideos       Boolean  @default(true) @map("autoplay_videos")
+  showSensitiveContent Boolean  @default(false) @map("show_sensitive_content")
+  /// { [NotificationType]: { inApp: boolean, push: boolean, email: boolean } }
+  notificationPrefs    Json     @default("{}") @map("notification_prefs")
+  createdAt            DateTime @default(now()) @map("created_at")
+  updatedAt            DateTime @updatedAt @map("updated_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("user_settings")
+}
+
+model UserPrivacy {
+  userId            String          @id @map("user_id") @db.Uuid
+  isPrivate         Boolean         @default(false) @map("is_private")
+  hideLikes         Boolean         @default(false) @map("hide_likes")
+  hideFollowerList  Boolean         @default(false) @map("hide_follower_list")
+  messagePermission AudienceSetting @default(EVERYONE) @map("message_permission")
+  mentionPermission AudienceSetting @default(EVERYONE) @map("mention_permission")
+  tagPermission     AudienceSetting @default(EVERYONE) @map("tag_permission")
+  commentPermission AudienceSetting @default(EVERYONE) @map("comment_permission")
+  /// When false the account is excluded from search and suggestions.
+  searchVisible     Boolean         @default(true) @map("search_visible")
+  /// When false presence ("online") and read receipts are not shared.
+  activityVisible   Boolean         @default(true) @map("activity_visible")
+  /// When false, department, course and year are hidden from other students.
+  showAcademicInfo  Boolean         @default(true) @map("show_academic_info")
+  createdAt         DateTime        @default(now()) @map("created_at")
+  updatedAt         DateTime        @updatedAt @map("updated_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("user_privacy")
+}
+
+/// One row per signed-in browser/app. The refresh token is stored hashed and
+/// rotated on every use; presenting a superseded token revokes the session.
+model UserSession {
+  id                String    @id @default(uuid(7)) @db.Uuid
+  userId            String    @map("user_id") @db.Uuid
+  deviceId          String?   @map("device_id") @db.Uuid
+  refreshTokenHash  String    @unique @map("refresh_token_hash")
+  /// Hash of the token that was valid before the last rotation.
+  previousTokenHash String?   @map("previous_token_hash")
+  rotatedAt         DateTime? @map("rotated_at")
+  ip                String?
+  userAgent         String?   @map("user_agent")
+  createdAt         DateTime  @default(now()) @map("created_at")
+  lastUsedAt        DateTime  @default(now()) @map("last_used_at")
+  expiresAt         DateTime  @map("expires_at")
+  revokedAt         DateTime? @map("revoked_at")
+  revokedReason     String?   @map("revoked_reason")
+
+  user   User        @relation(fields: [userId], references: [id], onDelete: Cascade)
+  device UserDevice? @relation(fields: [deviceId], references: [id], onDelete: SetNull)
+
+  @@index([userId, revokedAt])
+  @@index([previousTokenHash])
+  @@index([expiresAt])
+  @@map("user_sessions")
+}
+
+model UserDevice {
+  id               String   @id @default(uuid(7)) @db.Uuid
+  userId           String   @map("user_id") @db.Uuid
+  /// SHA-256 of the long-lived device cookie. Never the cookie itself.
+  fingerprintHash  String   @map("fingerprint_hash")
+  name             String
+  platform         String?
+  /// Web Push subscription (endpoint + keys) when the user enabled push.
+  pushSubscription Json?    @map("push_subscription")
+  trusted          Boolean  @default(false)
+  lastIp           String?  @map("last_ip")
+  firstSeenAt      DateTime @default(now()) @map("first_seen_at")
+  lastSeenAt       DateTime @default(now()) @map("last_seen_at")
+
+  user        User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+  sessions    UserSession[]
+  loginEvents LoginEvent[]
+
+  @@unique([userId, fingerprintHash])
+  @@map("user_devices")
+}
+
+/// Login activity shown to the user and used for risk scoring.
+model LoginEvent {
+  id         String   @id @default(uuid(7)) @db.Uuid
+  userId     String?  @map("user_id") @db.Uuid
+  deviceId   String?  @map("device_id") @db.Uuid
+  success    Boolean
+  /// e.g. PASSWORD, GOOGLE, REFRESH_REUSE, BAD_PASSWORD, LOCKED, SUSPENDED
+  method     String
+  reason     String?
+  suspicious Boolean  @default(false)
+  ip         String?
+  userAgent  String?  @map("user_agent")
+  createdAt  DateTime @default(now()) @map("created_at")
+
+  user   User?       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  device UserDevice? @relation(fields: [deviceId], references: [id], onDelete: SetNull)
+
+  @@index([userId, createdAt(sort: Desc)])
+  @@index([createdAt])
+  @@map("login_events")
+}
+
+/// Single-use tokens / OTPs. Only a keyed hash is stored.
+model AuthToken {
+  id         String        @id @default(uuid(7)) @db.Uuid
+  userId     String        @map("user_id") @db.Uuid
+  type       AuthTokenType
+  tokenHash  String        @map("token_hash")
+  /// The email or phone the token was sent to.
+  target     String
+  attempts   Int           @default(0)
+  expiresAt  DateTime      @map("expires_at")
+  consumedAt DateTime?     @map("consumed_at")
+  createdAt  DateTime      @default(now()) @map("created_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, type, consumedAt])
+  @@index([tokenHash])
+  @@index([expiresAt])
+  @@map("auth_tokens")
+}
+
+model ConsentRecord {
+  id          String         @id @default(uuid(7)) @db.Uuid
+  userId      String         @map("user_id") @db.Uuid
+  purpose     ConsentPurpose
+  /// Version of the notice the user agreed to.
+  version     String
+  grantedAt   DateTime       @default(now()) @map("granted_at")
+  withdrawnAt DateTime?      @map("withdrawn_at")
+  ip          String?
+  userAgent   String?        @map("user_agent")
+
+  user     User                  @relation(fields: [userId], references: [id], onDelete: Cascade)
+  attempts VerificationAttempt[]
+
+  @@index([userId, purpose])
+  @@map("consent_records")
+}
+
+model DataExportRequest {
+  id          String       @id @default(uuid(7)) @db.Uuid
+  userId      String       @map("user_id") @db.Uuid
+  status      ExportStatus @default(PENDING)
+  /// Object key in the private bucket once the archive is ready.
+  fileKey     String?      @map("file_key")
+  failure     String?
+  requestedAt DateTime     @default(now()) @map("requested_at")
+  completedAt DateTime?    @map("completed_at")
+  expiresAt   DateTime?    @map("expires_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, requestedAt(sort: Desc)])
+  @@map("data_export_requests")
+}
+
+// ============================================================================
+// Colleges & campus membership
+//
+// REAL is college-only: an account exists because a student proved control of
+// an email address on a verified college domain. Everything about *which*
+// college someone belongs to is derived from that address on the server and
+// stored here; none of it is ever accepted from a request.
+//
+// Integrity is enforced by the database, not only by code:
+//   * a course's department must be in the same college (composite FK);
+//   * a batch's course must be in the same college (composite FK);
+//   * a membership's department / course / batch must belong to the
+//     membership's own college and to each other (composite FKs + CHECKs in
+//     the migration SQL).
+// ============================================================================
+
+model College {
+  id               String        @id @default(uuid(7)) @db.Uuid
+  name             String        @unique
+  shortName        String?       @map("short_name")
+  slug             String        @unique
+  city             String?
+  state            String?
+  status           CollegeStatus @default(ACTIVE)
+  /// Students with an email on a verified domain of this college may sign up.
+  /// During the campus beta exactly one college has this set
+  /// (see scripts/setup-college.ts).
+  registrationOpen Boolean       @default(false) @map("registration_open")
+  createdAt        DateTime      @default(now()) @map("created_at")
+  updatedAt        DateTime      @updatedAt @map("updated_at")
+
+  domains     CollegeDomain[]
+  departments Department[]
+  courses     Course[]
+  batches     Batch[]
+  memberships CollegeMembership[]
+  signups     CollegeSignup[]
+  communities Community[]
+
+  @@index([registrationOpen, status])
+  @@map("colleges")
+}
+
+/// An email domain owned by a college. One domain belongs to one college.
+model CollegeDomain {
+  id         String    @id @default(uuid(7)) @db.Uuid
+  collegeId  String    @map("college_id") @db.Uuid
+  /// Lower-case host part of student addresses, e.g. "college.ac.in".
+  domain     String    @unique
+  /// Only verified domains are honoured at sign-up.
+  verifiedAt DateTime? @map("verified_at")
+  createdAt  DateTime  @default(now()) @map("created_at")
+
+  college College @relation(fields: [collegeId], references: [id], onDelete: Cascade)
+
+  @@index([collegeId])
+  @@map("college_domains")
+}
+
+model Department {
+  id        String   @id @default(uuid(7)) @db.Uuid
+  collegeId String   @map("college_id") @db.Uuid
+  name      String
+  isActive  Boolean  @default(true) @map("is_active")
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  college     College             @relation(fields: [collegeId], references: [id], onDelete: Cascade)
+  courses     Course[]
+  memberships CollegeMembership[]
+
+  @@unique([collegeId, name])
+  /// Target of the composite foreign keys that pin a row to this college.
+  @@unique([id, collegeId])
+  @@map("departments")
+}
+
+model Course {
+  id            String   @id @default(uuid(7)) @db.Uuid
+  collegeId     String   @map("college_id") @db.Uuid
+  departmentId  String   @map("department_id") @db.Uuid
+  name          String
+  /// Length of the programme; bounds the "year of study" a student may pick.
+  durationYears Int      @map("duration_years")
+  isActive      Boolean  @default(true) @map("is_active")
+  createdAt     DateTime @default(now()) @map("created_at")
+  updatedAt     DateTime @updatedAt @map("updated_at")
+
+  college     College             @relation(fields: [collegeId], references: [id], onDelete: Cascade)
+  /// Composite: the department must belong to the same college.
+  department  Department          @relation(fields: [departmentId, collegeId], references: [id, collegeId], onDelete: Cascade)
+  batches     Batch[]
+  memberships CollegeMembership[]
+
+  @@unique([departmentId, name])
+  @@unique([id, departmentId])
+  @@unique([id, collegeId])
+  @@index([collegeId])
+  @@map("courses")
+}
+
+/// One intake of one course, e.g. "MBA 2026–2028". Created by the server the
+/// first time a student of that intake finishes onboarding.
+model Batch {
+  id        String   @id @default(uuid(7)) @db.Uuid
+  collegeId String   @map("college_id") @db.Uuid
+  courseId  String   @map("course_id") @db.Uuid
+  /// Calendar year in which the academic year of the first year began.
+  startYear Int      @map("start_year")
+  endYear   Int      @map("end_year")
+  createdAt DateTime @default(now()) @map("created_at")
+
+  college     College             @relation(fields: [collegeId], references: [id], onDelete: Cascade)
+  /// Composite: the course must belong to the same college.
+  course      Course              @relation(fields: [courseId, collegeId], references: [id, collegeId], onDelete: Cascade)
+  memberships CollegeMembership[]
+
+  @@unique([courseId, startYear])
+  @@unique([id, courseId])
+  @@index([collegeId])
+  @@map("batches")
+}
+
+/// A student's place in their college. One per account: one verified student
+/// identity, one campus.
+model CollegeMembership {
+  id             String      @id @default(uuid(7)) @db.Uuid
+  userId         String      @unique @map("user_id") @db.Uuid
+  collegeId      String      @map("college_id") @db.Uuid
+  role           CollegeRole @default(STUDENT)
+  /// Domain of the college email that proved membership.
+  verifiedDomain String      @map("verified_domain")
+  verifiedAt     DateTime    @default(now()) @map("verified_at")
+  departmentId   String?     @map("department_id") @db.Uuid
+  courseId       String?     @map("course_id") @db.Uuid
+  batchId        String?     @map("batch_id") @db.Uuid
+  /// Set once department, course and batch have all been chosen.
+  onboardedAt    DateTime?   @map("onboarded_at")
+  createdAt      DateTime    @default(now()) @map("created_at")
+  updatedAt      DateTime    @updatedAt @map("updated_at")
+
+  user       User        @relation(fields: [userId], references: [id], onDelete: Cascade)
+  college    College     @relation(fields: [collegeId], references: [id], onDelete: Restrict)
+  /// Composite: the department must be in this membership's college…
+  department Department? @relation(fields: [departmentId, collegeId], references: [id, collegeId], onDelete: Restrict)
+  /// …the course in that department…
+  course     Course?     @relation(fields: [courseId, departmentId], references: [id, departmentId], onDelete: Restrict)
+  /// …and the batch an intake of that course.
+  batch      Batch?      @relation(fields: [batchId, courseId], references: [id, courseId], onDelete: Restrict)
+
+  communities CommunityMember[]
+
+  @@index([collegeId, departmentId])
+  @@index([batchId])
+  /// Target of the composite foreign key that keeps community members inside
+  /// the community's own college.
+  @@unique([userId, collegeId])
+  @@map("college_memberships")
+}
+
+// ============================================================================
+// Communities
+//
+//   A community is a discussion space inside ONE college. Its posts are
+//   ordinary rows in `posts` (with `community_id` set), so comments, likes,
+//   polls, reports and platform moderation all work on them unchanged.
+//   `community_members.college_id` carries composite foreign keys to both the
+//   community and the member's college membership, so a student can never be
+//   stored as a member of another college's community, even if application
+//   code were wrong.
+// ============================================================================
+
+model Community {
+  id          String            @id @default(uuid(7)) @db.Uuid
+  collegeId   String            @map("college_id") @db.Uuid
+  /// Lower-case, URL-safe, unique within the college; derived from the name.
+  slug        String
+  name        String
+  description String            @default("")
+  category    CommunityCategory @default(GENERAL)
+  /// Null once the creator's account is gone; the community lives on.
+  createdById String?           @map("created_by_id") @db.Uuid
+  /// Exact counters, kept in step with the rows in the same transaction.
+  memberCount Int               @default(0) @map("member_count")
+  postCount   Int               @default(0) @map("post_count")
+  createdAt   DateTime          @default(now()) @map("created_at")
+  updatedAt   DateTime          @updatedAt @map("updated_at")
+
+  college   College           @relation(fields: [collegeId], references: [id], onDelete: Cascade)
+  createdBy User?             @relation("CommunityCreator", fields: [createdById], references: [id], onDelete: SetNull)
+  members   CommunityMember[]
+  posts     Post[]
+
+  @@unique([collegeId, slug])
+  @@unique([id, collegeId])
+  @@index([collegeId, memberCount(sort: Desc)])
+  @@map("communities")
+}
+
+model CommunityMember {
+  communityId String        @map("community_id") @db.Uuid
+  userId      String        @map("user_id") @db.Uuid
+  /// Always the community's college; see the section comment above.
+  collegeId   String        @map("college_id") @db.Uuid
+  role        CommunityRole @default(MEMBER)
+  createdAt   DateTime      @default(now()) @map("created_at")
+
+  community  Community         @relation(fields: [communityId, collegeId], references: [id, collegeId], onDelete: Cascade)
+  membership CollegeMembership @relation(fields: [userId, collegeId], references: [userId, collegeId], onDelete: Cascade)
+  user       User              @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([communityId, userId])
+  @@index([userId, createdAt(sort: Desc)])
+  @@index([communityId, role])
+  @@map("community_members")
+}
+
+/// A college email in the middle of sign-up. Not an account: the account is
+/// created only after the emailed code has been confirmed. Neither the code
+/// nor the ticket is stored, only keyed / one-way hashes of them.
+model CollegeSignup {
+  id              String    @id @default(uuid(7)) @db.Uuid
+  /// Lower-cased address the code was sent to.
+  email           String
+  collegeId       String    @map("college_id") @db.Uuid
+  /// HMAC of the 6-digit code, keyed by a server secret and bound to this email.
+  codeHash        String    @map("code_hash")
+  /// Wrong guesses so far; the code is burned at the limit.
+  attempts        Int       @default(0)
+  expiresAt       DateTime  @map("expires_at")
+  verifiedAt      DateTime? @map("verified_at")
+  /// SHA-256 of the single-use ticket handed out once the code is confirmed.
+  ticketHash      String?   @unique @map("ticket_hash")
+  ticketExpiresAt DateTime? @map("ticket_expires_at")
+  /// Set when the ticket created an account, or a newer code replaced this one.
+  consumedAt      DateTime? @map("consumed_at")
+  createdAt       DateTime  @default(now()) @map("created_at")
+
+  college College @relation(fields: [collegeId], references: [id], onDelete: Cascade)
+
+  @@index([email, createdAt(sort: Desc)])
+  @@index([expiresAt])
+  @@map("college_signups")
+}
+
+// ============================================================================
+// Verification
+//
+// Data minimisation: nothing in these tables is an Aadhaar number, a KYC
+// document, an OTP, a biometric or a provider credential. We keep a status,
+// the provider's opaque reference and an HMAC fingerprint used only to stop
+// one person verifying several personal accounts.
+// ============================================================================
+
+model UserVerification {
+  id          String             @id @default(uuid(7)) @db.Uuid
+  userId      String             @map("user_id") @db.Uuid
+  type        VerificationType
+  status      VerificationStatus @default(NOT_STARTED)
+  /// verification_provider
+  provider    String?
+  /// verification_reference_id: the provider's opaque transaction reference.
+  referenceId String?            @map("reference_id")
+  /// verification_method, as reported by the provider (e.g. AADHAAR_OTP_EKYC).
+  method      String?
+  verifiedAt  DateTime?          @map("verified_at")
+  /// verification_expiry
+  expiresAt   DateTime?          @map("expires_at")
+  /// verification_audit_id: the audit row that recorded the final decision.
+  auditId     String?            @unique @map("audit_id") @db.Uuid
+  failureCode String?            @map("failure_code")
+  createdAt   DateTime           @default(now()) @map("created_at")
+  updatedAt   DateTime           @updatedAt @map("updated_at")
+
+  user  User               @relation(fields: [userId], references: [id], onDelete: Cascade)
+  audit VerificationAudit? @relation("DecisionAudit", fields: [auditId], references: [id], onDelete: SetNull)
+
+  @@unique([userId, type])
+  @@index([status, type])
+  @@index([expiresAt])
+  @@map("user_verification")
+}
+
+model VerificationAttempt {
+  id                String                    @id @default(uuid(7)) @db.Uuid
+  userId            String                    @map("user_id") @db.Uuid
+  type              VerificationType
+  provider          String
+  status            VerificationAttemptStatus @default(CREATED)
+  /// The provider's session id for this attempt (opaque).
+  providerSessionId String?                   @unique @map("provider_session_id")
+  /// Hash of the anti-CSRF state bound to the provider redirect.
+  stateHash         String                    @map("state_hash")
+  consentId         String?                   @map("consent_id") @db.Uuid
+  failureCode       String?                   @map("failure_code")
+  /// Free-text note for business / creator applications. No KYC data.
+  applicantNote     String?                   @map("applicant_note")
+  startedAt         DateTime                  @default(now()) @map("started_at")
+  completedAt       DateTime?                 @map("completed_at")
+  expiresAt         DateTime                  @map("expires_at")
+
+  user    User                @relation(fields: [userId], references: [id], onDelete: Cascade)
+  consent ConsentRecord?      @relation(fields: [consentId], references: [id], onDelete: SetNull)
+  audits  VerificationAudit[]
+
+  @@index([userId, startedAt(sort: Desc)])
+  @@index([status, expiresAt])
+  @@map("verification_attempts")
+}
+
+/// Append-only trail of everything that happened to a verification.
+model VerificationAudit {
+  id        String         @id @default(uuid(7)) @db.Uuid
+  userId    String         @map("user_id") @db.Uuid
+  attemptId String?        @map("attempt_id") @db.Uuid
+  type      VerificationType
+  /// e.g. STARTED, CONSENT_GRANTED, REDIRECTED, VERIFIED, FAILED,
+  /// DUPLICATE_IDENTITY, EXPIRED, REVOKED, ADMIN_APPROVED, ADMIN_REJECTED
+  action    String
+  actorType AuditActorType @map("actor_type")
+  actorId   String?        @map("actor_id") @db.Uuid
+  /// Non-identifying context only (provider name, failure code, ...).
+  metadata  Json           @default("{}")
+  createdAt DateTime       @default(now()) @map("created_at")
+
+  user     User                 @relation(fields: [userId], references: [id], onDelete: Cascade)
+  attempt  VerificationAttempt? @relation(fields: [attemptId], references: [id], onDelete: SetNull)
+  decision UserVerification?    @relation("DecisionAudit")
+
+  @@index([userId, createdAt(sort: Desc)])
+  @@index([attemptId])
+  @@map("verification_audit")
+}
+
+/// users -> user_verification -> provider -> reference.
+/// `fingerprint` is HMAC(pepper, provider-issued identity token). The unique
+/// index is what enforces one verified personal account per real person.
+model VerificationIdentityLink {
+  id          String   @id @default(uuid(7)) @db.Uuid
+  userId      String   @unique @map("user_id") @db.Uuid
+  provider    String
+  fingerprint String   @unique
+  createdAt   DateTime @default(now()) @map("created_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("verification_identity_links")
+}
+
+// ============================================================================
+// Social graph
+// ============================================================================
+
+model Follow {
+  followerId  String   @map("follower_id") @db.Uuid
+  followingId String   @map("following_id") @db.Uuid
+  createdAt   DateTime @default(now()) @map("created_at")
+
+  follower  User @relation("FollowSource", fields: [followerId], references: [id], onDelete: Cascade)
+  following User @relation("FollowTarget", fields: [followingId], references: [id], onDelete: Cascade)
+
+  @@id([followerId, followingId])
+  @@index([followingId, createdAt(sort: Desc)])
+  @@index([followerId, createdAt(sort: Desc)])
+  @@map("follows")
+}
+
+model FollowRequest {
+  id          String              @id @default(uuid(7)) @db.Uuid
+  requesterId String              @map("requester_id") @db.Uuid
+  targetId    String              @map("target_id") @db.Uuid
+  status      FollowRequestStatus @default(PENDING)
+  createdAt   DateTime            @default(now()) @map("created_at")
+  updatedAt   DateTime            @updatedAt @map("updated_at")
+
+  requester User @relation("RequestSource", fields: [requesterId], references: [id], onDelete: Cascade)
+  target    User @relation("RequestTarget", fields: [targetId], references: [id], onDelete: Cascade)
+
+  @@unique([requesterId, targetId])
+  @@index([targetId, status, createdAt(sort: Desc)])
+  @@map("follow_requests")
+}
+
+model Block {
+  blockerId String   @map("blocker_id") @db.Uuid
+  blockedId String   @map("blocked_id") @db.Uuid
+  createdAt DateTime @default(now()) @map("created_at")
+
+  blocker User @relation("BlockSource", fields: [blockerId], references: [id], onDelete: Cascade)
+  blocked User @relation("BlockTarget", fields: [blockedId], references: [id], onDelete: Cascade)
+
+  @@id([blockerId, blockedId])
+  @@index([blockedId])
+  @@map("blocks")
+}
+
+model Mute {
+  muterId   String   @map("muter_id") @db.Uuid
+  mutedId   String   @map("muted_id") @db.Uuid
+  createdAt DateTime @default(now()) @map("created_at")
+
+  muter User @relation("MuteSource", fields: [muterId], references: [id], onDelete: Cascade)
+  muted User @relation("MuteTarget", fields: [mutedId], references: [id], onDelete: Cascade)
+
+  @@id([muterId, mutedId])
+  @@map("mutes")
+}
+
+/// Soft block: the restricted user's comments are visible only to themselves
+/// and their messages land in requests.
+model Restrict {
+  restricterId String   @map("restricter_id") @db.Uuid
+  restrictedId String   @map("restricted_id") @db.Uuid
+  createdAt    DateTime @default(now()) @map("created_at")
+
+  restricter User @relation("RestrictSource", fields: [restricterId], references: [id], onDelete: Cascade)
+  restricted User @relation("RestrictTarget", fields: [restrictedId], references: [id], onDelete: Cascade)
+
+  @@id([restricterId, restrictedId])
+  @@index([restrictedId])
+  @@map("restricts")
+}
+
+/// Viewer -> author interaction strength, used as the "relationship" signal.
+model UserAffinity {
+  viewerId  String   @map("viewer_id") @db.Uuid
+  authorId  String   @map("author_id") @db.Uuid
+  score     Float    @default(0)
+  updatedAt DateTime @default(now()) @map("updated_at")
+
+  viewer User @relation("AffinityViewer", fields: [viewerId], references: [id], onDelete: Cascade)
+  author User @relation("AffinityAuthor", fields: [authorId], references: [id], onDelete: Cascade)
+
+  @@id([viewerId, authorId])
+  @@index([viewerId, score(sort: Desc)])
+  @@map("user_affinity")
+}
+
+/// Per-user topic interest, learned from engagement with hashtags.
+model UserInterest {
+  userId    String   @map("user_id") @db.Uuid
+  hashtagId String   @map("hashtag_id") @db.Uuid
+  score     Float    @default(0)
+  updatedAt DateTime @default(now()) @map("updated_at")
+
+  user    User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  hashtag Hashtag @relation(fields: [hashtagId], references: [id], onDelete: Cascade)
+
+  @@id([userId, hashtagId])
+  @@index([userId, score(sort: Desc)])
+  @@map("user_interests")
+}
+
+// ============================================================================
+// Media
+// ============================================================================
+
+model MediaAsset {
+  id            String       @id @default(uuid(7)) @db.Uuid
+  ownerId       String       @map("owner_id") @db.Uuid
+  kind          MediaKind
+  purpose       MediaPurpose
+  status        MediaStatus  @default(PENDING_UPLOAD)
+  scanStatus    ScanStatus   @default(PENDING) @map("scan_status")
+  /// Key of the raw upload in the quarantine bucket.
+  uploadKey     String       @map("upload_key")
+  /// Bucket the processed renditions live in (media or private).
+  bucket        String?
+  /// MIME type declared by the client, then confirmed from the file bytes.
+  mimeType      String       @map("mime_type")
+  originalName  String?      @map("original_name")
+  sizeBytes     BigInt       @map("size_bytes")
+  width         Int?
+  height        Int?
+  durationMs    Int?         @map("duration_ms")
+  /// { [variantName]: { key, width, height, mimeType, bytes } }
+  variants      Json         @default("{}")
+  posterKey     String?      @map("poster_key")
+  altText       String?      @map("alt_text")
+  failureReason String?      @map("failure_reason")
+  createdAt     DateTime     @default(now()) @map("created_at")
+  updatedAt     DateTime     @updatedAt @map("updated_at")
+  deletedAt     DateTime?    @map("deleted_at")
+
+  owner        User           @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  avatarOf     UserProfile?   @relation("ProfileAvatar")
+  coverOf      UserProfile?   @relation("ProfileCover")
+  postMedia    PostMedia[]
+  storyMedia   StoryMedia[]
+  messageMedia MessageMedia[]
+
+  @@index([ownerId, createdAt(sort: Desc)])
+  @@index([status, createdAt])
+  @@map("media_assets")
+}
+
+// ============================================================================
+// Posts
+// ============================================================================
+
+model Hashtag {
+  id        String   @id @default(uuid(7)) @db.Uuid
+  /// Lower-cased, without the leading '#'.
+  tag       String   @unique
+  postCount Int      @default(0) @map("post_count")
+  /// Blocked tags are never suggested, trended or searchable.
+  isBlocked Boolean  @default(false) @map("is_blocked")
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  posts     PostHashtag[]
+  followers HashtagFollow[]
+  interests UserInterest[]
+
+  @@index([postCount(sort: Desc)])
+  @@index([tag(ops: raw("gin_trgm_ops"))], type: Gin, map: "hashtags_tag_trgm_idx")
+  @@map("hashtags")
+}
+
+model HashtagFollow {
+  userId    String   @map("user_id") @db.Uuid
+  hashtagId String   @map("hashtag_id") @db.Uuid
+  createdAt DateTime @default(now()) @map("created_at")
+
+  user    User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  hashtag Hashtag @relation(fields: [hashtagId], references: [id], onDelete: Cascade)
+
+  @@id([userId, hashtagId])
+  @@index([hashtagId])
+  @@map("hashtag_follows")
+}
+
+model Post {
+  id               String         @id @default(uuid(7)) @db.Uuid
+  authorId         String         @map("author_id") @db.Uuid
+  type             PostType       @default(TEXT)
+  content          String         @default("")
+  visibility       PostVisibility @default(PUBLIC)
+  status           ContentStatus  @default(ACTIVE)
+  /// Set for quote reposts.
+  quotedPostId     String?        @map("quoted_post_id") @db.Uuid
+  linkUrl          String?        @map("link_url")
+  /// Sound attribution shown on reels, e.g. "Original audio".
+  audioTitle       String?        @map("audio_title")
+  /// Set for a post made inside a community (a discussion, question or poll).
+  communityId      String?        @map("community_id") @db.Uuid
+  /// Pinned to the top of its community by a moderator. Community posts only.
+  pinnedAt         DateTime?      @map("pinned_at")
+  language         String?
+  isSensitive      Boolean        @default(false) @map("is_sensitive")
+  commentsDisabled Boolean        @default(false) @map("comments_disabled")
+  likeCount        Int            @default(0) @map("like_count")
+  reactionCount    Int            @default(0) @map("reaction_count")
+  commentCount     Int            @default(0) @map("comment_count")
+  repostCount      Int            @default(0) @map("repost_count")
+  quoteCount       Int            @default(0) @map("quote_count")
+  bookmarkCount    Int            @default(0) @map("bookmark_count")
+  shareCount       Int            @default(0) @map("share_count")
+  viewCount        Int            @default(0) @map("view_count")
+  hideCount        Int            @default(0) @map("hide_count")
+  /// Engagement velocity with time decay; refreshed by the worker.
+  trendingScore    Float          @default(0) @map("trending_score")
+  editedAt         DateTime?      @map("edited_at")
+  createdAt        DateTime       @default(now()) @map("created_at")
+  updatedAt        DateTime       @updatedAt @map("updated_at")
+  deletedAt        DateTime?      @map("deleted_at")
+
+  searchVector Unsupported("tsvector")? @map("search_vector")
+
+  author     User           @relation(fields: [authorId], references: [id], onDelete: Cascade)
+  /// Restrict: a community that holds discussions is never silently emptied.
+  community  Community?     @relation(fields: [communityId], references: [id], onDelete: Restrict)
+  quotedPost Post?          @relation("PostQuotes", fields: [quotedPostId], references: [id], onDelete: SetNull)
+  quotes     Post[]         @relation("PostQuotes")
+  media      PostMedia[]
+  mentions   PostMention[]
+  hashtags   PostHashtag[]
+  likes      PostLike[]
+  reactions  PostReaction[]
+  comments   Comment[]
+  reposts    Repost[]
+  bookmarks  Bookmark[]
+  hides      PostHide[]
+  poll       Poll?
+
+  @@index([authorId, createdAt(sort: Desc), id(sort: Desc)])
+  @@index([createdAt(sort: Desc), id(sort: Desc)])
+  @@index([status, visibility, createdAt(sort: Desc)])
+  @@index([type, status, createdAt(sort: Desc)])
+  @@index([trendingScore(sort: Desc)])
+  @@index([quotedPostId])
+  @@index([communityId, createdAt(sort: Desc), id(sort: Desc)])
+  @@index([searchVector], type: Gin, map: "posts_search_idx")
+  @@map("posts")
+}
+
+model PostMedia {
+  id       String @id @default(uuid(7)) @db.Uuid
+  postId   String @map("post_id") @db.Uuid
+  mediaId  String @map("media_id") @db.Uuid
+  position Int    @default(0)
+
+  post  Post       @relation(fields: [postId], references: [id], onDelete: Cascade)
+  media MediaAsset @relation(fields: [mediaId], references: [id], onDelete: Cascade)
+
+  @@unique([postId, mediaId])
+  @@index([postId, position])
+  @@index([mediaId])
+  @@map("post_media")
+}
+
+model PostMention {
+  postId    String   @map("post_id") @db.Uuid
+  userId    String   @map("user_id") @db.Uuid
+  createdAt DateTime @default(now()) @map("created_at")
+
+  post Post @relation(fields: [postId], references: [id], onDelete: Cascade)
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([postId, userId])
+  @@index([userId, createdAt(sort: Desc)])
+  @@map("post_mentions")
+}
+
+model PostHashtag {
+  postId    String   @map("post_id") @db.Uuid
+  hashtagId String   @map("hashtag_id") @db.Uuid
+  createdAt DateTime @default(now()) @map("created_at")
+
+  post    Post    @relation(fields: [postId], references: [id], onDelete: Cascade)
+  hashtag Hashtag @relation(fields: [hashtagId], references: [id], onDelete: Cascade)
+
+  @@id([postId, hashtagId])
+  @@index([hashtagId, createdAt(sort: Desc)])
+  @@index([createdAt])
+  @@map("post_hashtags")
+}
+
+model PostLike {
+  postId    String   @map("post_id") @db.Uuid
+  userId    String   @map("user_id") @db.Uuid
+  createdAt DateTime @default(now()) @map("created_at")
+
+  post Post @relation(fields: [postId], references: [id], onDelete: Cascade)
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([postId, userId])
+  @@index([userId, createdAt(sort: Desc)])
+  @@index([postId, createdAt(sort: Desc)])
+  @@map("post_likes")
+}
+
+/// Emoji-style reactions, at most one per user per post (separate from likes).
+model PostReaction {
+  postId    String       @map("post_id") @db.Uuid
+  userId    String       @map("user_id") @db.Uuid
+  type      ReactionType
+  createdAt DateTime     @default(now()) @map("created_at")
+
+  post Post @relation(fields: [postId], references: [id], onDelete: Cascade)
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([postId, userId])
+  @@index([postId, type])
+  @@map("post_reactions")
+}
+
+/// Negative feedback: "hide this post" / "not interested".
+model PostHide {
+  postId    String     @map("post_id") @db.Uuid
+  userId    String     @map("user_id") @db.Uuid
+  reason    HideReason @default(HIDDEN)
+  createdAt DateTime   @default(now()) @map("created_at")
+
+  post Post @relation(fields: [postId], references: [id], onDelete: Cascade)
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([postId, userId])
+  @@index([userId, createdAt(sort: Desc)])
+  @@map("post_hides")
+}
+
+model Poll {
+  id        String   @id @default(uuid(7)) @db.Uuid
+  postId    String   @unique @map("post_id") @db.Uuid
+  expiresAt DateTime @map("expires_at")
+  voteCount Int      @default(0) @map("vote_count")
+  createdAt DateTime @default(now()) @map("created_at")
+
+  post    Post         @relation(fields: [postId], references: [id], onDelete: Cascade)
+  options PollOption[]
+  votes   PollVote[]
+
+  @@map("polls")
+}
+
+model PollOption {
+  id        String @id @default(uuid(7)) @db.Uuid
+  pollId    String @map("poll_id") @db.Uuid
+  text      String
+  position  Int
+  voteCount Int    @default(0) @map("vote_count")
+
+  poll  Poll       @relation(fields: [pollId], references: [id], onDelete: Cascade)
+  votes PollVote[]
+
+  @@unique([pollId, position])
+  @@map("poll_options")
+}
+
+model PollVote {
+  pollId    String   @map("poll_id") @db.Uuid
+  userId    String   @map("user_id") @db.Uuid
+  optionId  String   @map("option_id") @db.Uuid
+  createdAt DateTime @default(now()) @map("created_at")
+
+  poll   Poll       @relation(fields: [pollId], references: [id], onDelete: Cascade)
+  option PollOption @relation(fields: [optionId], references: [id], onDelete: Cascade)
+  user   User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([pollId, userId])
+  @@index([optionId])
+  @@map("poll_votes")
+}
+
+model Comment {
+  id         String        @id @default(uuid(7)) @db.Uuid
+  postId     String        @map("post_id") @db.Uuid
+  authorId   String        @map("author_id") @db.Uuid
+  /// Top-level comment this reply belongs to (threads are one level deep).
+  parentId   String?       @map("parent_id") @db.Uuid
+  content    String
+  status     ContentStatus @default(ACTIVE)
+  likeCount  Int           @default(0) @map("like_count")
+  replyCount Int           @default(0) @map("reply_count")
+  editedAt   DateTime?     @map("edited_at")
+  createdAt  DateTime      @default(now()) @map("created_at")
+  updatedAt  DateTime      @updatedAt @map("updated_at")
+  deletedAt  DateTime?     @map("deleted_at")
+
+  searchVector Unsupported("tsvector")? @map("search_vector")
+
+  post    Post          @relation(fields: [postId], references: [id], onDelete: Cascade)
+  author  User          @relation(fields: [authorId], references: [id], onDelete: Cascade)
+  parent  Comment?      @relation("CommentReplies", fields: [parentId], references: [id], onDelete: Cascade)
+  replies Comment[]     @relation("CommentReplies")
+  likes   CommentLike[]
+
+  @@index([postId, parentId, createdAt(sort: Desc), id(sort: Desc)])
+  @@index([parentId, createdAt])
+  @@index([authorId, createdAt(sort: Desc)])
+  @@index([searchVector], type: Gin, map: "comments_search_idx")
+  @@map("comments")
+}
+
+model CommentLike {
+  commentId String   @map("comment_id") @db.Uuid
+  userId    String   @map("user_id") @db.Uuid
+  createdAt DateTime @default(now()) @map("created_at")
+
+  comment Comment @relation(fields: [commentId], references: [id], onDelete: Cascade)
+  user    User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([commentId, userId])
+  @@index([userId])
+  @@map("comment_likes")
+}
+
+/// A plain repost. Quote reposts are posts with quoted_post_id set.
+model Repost {
+  id        String   @id @default(uuid(7)) @db.Uuid
+  userId    String   @map("user_id") @db.Uuid
+  postId    String   @map("post_id") @db.Uuid
+  createdAt DateTime @default(now()) @map("created_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+  post Post @relation(fields: [postId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, postId])
+  @@index([userId, createdAt(sort: Desc)])
+  @@index([postId, createdAt(sort: Desc)])
+  @@map("reposts")
+}
+
+model BookmarkCollection {
+  id        String   @id @default(uuid(7)) @db.Uuid
+  userId    String   @map("user_id") @db.Uuid
+  name      String
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  user      User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  bookmarks Bookmark[]
+
+  @@unique([userId, name])
+  @@map("bookmark_collections")
+}
+
+model Bookmark {
+  id           String   @id @default(uuid(7)) @db.Uuid
+  userId       String   @map("user_id") @db.Uuid
+  postId       String   @map("post_id") @db.Uuid
+  collectionId String?  @map("collection_id") @db.Uuid
+  createdAt    DateTime @default(now()) @map("created_at")
+
+  user       User                @relation(fields: [userId], references: [id], onDelete: Cascade)
+  post       Post                @relation(fields: [postId], references: [id], onDelete: Cascade)
+  collection BookmarkCollection? @relation(fields: [collectionId], references: [id], onDelete: SetNull)
+
+  @@unique([userId, postId])
+  @@index([userId, createdAt(sort: Desc), id(sort: Desc)])
+  @@index([collectionId, createdAt(sort: Desc)])
+  @@map("bookmarks")
+}
+
+// ============================================================================
+// Stories
+// ============================================================================
+
+model Story {
+  id         String         @id @default(uuid(7)) @db.Uuid
+  authorId   String         @map("author_id") @db.Uuid
+  type       StoryType
+  text       String?
+  /// Named background preset for text stories.
+  background String?
+  visibility PostVisibility @default(FOLLOWERS)
+  status     ContentStatus  @default(ACTIVE)
+  viewCount  Int            @default(0) @map("view_count")
+  expiresAt  DateTime       @map("expires_at")
+  createdAt  DateTime       @default(now()) @map("created_at")
+  deletedAt  DateTime?      @map("deleted_at")
+
+  author    User            @relation(fields: [authorId], references: [id], onDelete: Cascade)
+  media     StoryMedia?
+  views     StoryView[]
+  reactions StoryReaction[]
+  replies   Message[]
+
+  @@index([authorId, expiresAt(sort: Desc)])
+  @@index([expiresAt])
+  @@map("stories")
+}
+
+model StoryMedia {
+  id      String @id @default(uuid(7)) @db.Uuid
+  storyId String @unique @map("story_id") @db.Uuid
+  mediaId String @map("media_id") @db.Uuid
+
+  story Story      @relation(fields: [storyId], references: [id], onDelete: Cascade)
+  media MediaAsset @relation(fields: [mediaId], references: [id], onDelete: Cascade)
+
+  @@index([mediaId])
+  @@map("story_media")
+}
+
+model StoryView {
+  storyId  String   @map("story_id") @db.Uuid
+  viewerId String   @map("viewer_id") @db.Uuid
+  viewedAt DateTime @default(now()) @map("viewed_at")
+
+  story  Story @relation(fields: [storyId], references: [id], onDelete: Cascade)
+  viewer User  @relation(fields: [viewerId], references: [id], onDelete: Cascade)
+
+  @@id([storyId, viewerId])
+  @@index([viewerId])
+  @@map("story_views")
+}
+
+model StoryReaction {
+  storyId   String   @map("story_id") @db.Uuid
+  userId    String   @map("user_id") @db.Uuid
+  emoji     String
+  createdAt DateTime @default(now()) @map("created_at")
+
+  story Story @relation(fields: [storyId], references: [id], onDelete: Cascade)
+  user  User  @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([storyId, userId])
+  @@map("story_reactions")
+}
+
+/// "Hide my story from…": a per-owner deny list.
+model StoryHiddenUser {
+  ownerId      String   @map("owner_id") @db.Uuid
+  hiddenUserId String   @map("hidden_user_id") @db.Uuid
+  createdAt    DateTime @default(now()) @map("created_at")
+
+  owner  User @relation("StoryOwner", fields: [ownerId], references: [id], onDelete: Cascade)
+  hidden User @relation("StoryHidden", fields: [hiddenUserId], references: [id], onDelete: Cascade)
+
+  @@id([ownerId, hiddenUserId])
+  @@index([hiddenUserId])
+  @@map("story_hidden_users")
+}
+
+// ============================================================================
+// Messaging
+// ============================================================================
+
+model Conversation {
+  id            String           @id @default(uuid(7)) @db.Uuid
+  type          ConversationType
+  title         String?
+  createdById   String?          @map("created_by_id") @db.Uuid
+  /// "<lowerUserId>:<higherUserId>" for DIRECT chats, guaranteeing one per pair.
+  directKey     String?          @unique @map("direct_key")
+  lastMessageAt DateTime?        @map("last_message_at")
+  createdAt     DateTime         @default(now()) @map("created_at")
+  updatedAt     DateTime         @updatedAt @map("updated_at")
+  deletedAt     DateTime?        @map("deleted_at")
+
+  createdBy User?                @relation(fields: [createdById], references: [id], onDelete: SetNull)
+  members   ConversationMember[]
+  messages  Message[]
+
+  @@index([lastMessageAt(sort: Desc)])
+  @@map("conversations")
+}
+
+model ConversationMember {
+  id                String       @id @default(uuid(7)) @db.Uuid
+  conversationId    String       @map("conversation_id") @db.Uuid
+  userId            String       @map("user_id") @db.Uuid
+  role              MemberRole   @default(MEMBER)
+  status            MemberStatus @default(ACTIVE)
+  unreadCount       Int          @default(0) @map("unread_count")
+  lastReadMessageId String?      @map("last_read_message_id") @db.Uuid
+  lastReadAt        DateTime?    @map("last_read_at")
+  lastDeliveredAt   DateTime?    @map("last_delivered_at")
+  mutedUntil        DateTime?    @map("muted_until")
+  joinedAt          DateTime     @default(now()) @map("joined_at")
+  updatedAt         DateTime     @updatedAt @map("updated_at")
+
+  conversation Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  user         User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([conversationId, userId])
+  @@index([userId, status])
+  @@map("conversation_members")
+}
+
+model Message {
+  id              String      @id @default(uuid(7)) @db.Uuid
+  conversationId  String      @map("conversation_id") @db.Uuid
+  senderId        String?     @map("sender_id") @db.Uuid
+  type            MessageType @default(TEXT)
+  content         String      @default("")
+  replyToId       String?     @map("reply_to_id") @db.Uuid
+  forwardedFromId String?     @map("forwarded_from_id") @db.Uuid
+  storyId         String?     @map("story_id") @db.Uuid
+  /// Idempotency key supplied by the client so retries never duplicate.
+  clientId        String?     @map("client_id")
+  editedAt        DateTime?   @map("edited_at")
+  createdAt       DateTime    @default(now()) @map("created_at")
+  /// Deleted for everyone. Content is blanked when this is set.
+  deletedAt       DateTime?   @map("deleted_at")
+
+  searchVector Unsupported("tsvector")? @map("search_vector")
+
+  conversation  Conversation      @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  sender        User?             @relation(fields: [senderId], references: [id], onDelete: SetNull)
+  replyTo       Message?          @relation("MessageReplies", fields: [replyToId], references: [id], onDelete: SetNull)
+  replies       Message[]         @relation("MessageReplies")
+  forwardedFrom Message?          @relation("MessageForwards", fields: [forwardedFromId], references: [id], onDelete: SetNull)
+  forwards      Message[]         @relation("MessageForwards")
+  story         Story?            @relation(fields: [storyId], references: [id], onDelete: SetNull)
+  media         MessageMedia[]
+  reactions     MessageReaction[]
+  reads         MessageRead[]
+
+  @@unique([senderId, clientId])
+  @@index([conversationId, createdAt(sort: Desc), id(sort: Desc)])
+  @@index([searchVector], type: Gin, map: "messages_search_idx")
+  @@map("messages")
+}
+
+model MessageMedia {
+  id        String @id @default(uuid(7)) @db.Uuid
+  messageId String @map("message_id") @db.Uuid
+  mediaId   String @map("media_id") @db.Uuid
+  position  Int    @default(0)
+
+  message Message    @relation(fields: [messageId], references: [id], onDelete: Cascade)
+  media   MediaAsset @relation(fields: [mediaId], references: [id], onDelete: Cascade)
+
+  @@unique([messageId, mediaId])
+  @@index([mediaId])
+  @@map("message_media")
+}
+
+model MessageReaction {
+  messageId String   @map("message_id") @db.Uuid
+  userId    String   @map("user_id") @db.Uuid
+  emoji     String
+  createdAt DateTime @default(now()) @map("created_at")
+
+  message Message @relation(fields: [messageId], references: [id], onDelete: Cascade)
+  user    User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([messageId, userId])
+  @@map("message_reactions")
+}
+
+model MessageRead {
+  messageId String   @map("message_id") @db.Uuid
+  userId    String   @map("user_id") @db.Uuid
+  readAt    DateTime @default(now()) @map("read_at")
+
+  message Message @relation(fields: [messageId], references: [id], onDelete: Cascade)
+  user    User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([messageId, userId])
+  @@index([userId])
+  @@map("message_reads")
+}
+
+// ============================================================================
+// Notifications
+// ============================================================================
+
+model Notification {
+  id          String           @id @default(uuid(7)) @db.Uuid
+  recipientId String           @map("recipient_id") @db.Uuid
+  actorId     String?          @map("actor_id") @db.Uuid
+  type        NotificationType
+  /// What the notification points at, e.g. ("POST", <postId>).
+  entityType  String?          @map("entity_type")
+  entityId    String?          @map("entity_id") @db.Uuid
+  /// Small, display-only payload (excerpt, status). No sensitive data.
+  data        Json             @default("{}")
+  /// Makes repeated events (like, unlike, like) collapse into one row.
+  dedupeKey   String?          @unique @map("dedupe_key")
+  readAt      DateTime?        @map("read_at")
+  createdAt   DateTime         @default(now()) @map("created_at")
+
+  recipient User  @relation("NotificationRecipient", fields: [recipientId], references: [id], onDelete: Cascade)
+  actor     User? @relation("NotificationActor", fields: [actorId], references: [id], onDelete: Cascade)
+
+  @@index([recipientId, createdAt(sort: Desc), id(sort: Desc)])
+  @@index([recipientId, readAt])
+  @@map("notifications")
+}
+
+// ============================================================================
+// Reports & moderation
+// ============================================================================
+
+model Report {
+  id           String           @id @default(uuid(7)) @db.Uuid
+  reporterId   String?          @map("reporter_id") @db.Uuid
+  targetType   ReportTargetType @map("target_type")
+  targetId     String           @map("target_id") @db.Uuid
+  /// Owner of the reported content / the reported account.
+  targetUserId String?          @map("target_user_id") @db.Uuid
+  reason       ReportReason
+  details      String?
+  status       ReportStatus     @default(OPEN)
+  caseId       String?          @map("case_id") @db.Uuid
+  createdAt    DateTime         @default(now()) @map("created_at")
+  updatedAt    DateTime         @updatedAt @map("updated_at")
+
+  reporter   User?           @relation("ReportReporter", fields: [reporterId], references: [id], onDelete: SetNull)
+  targetUser User?           @relation("ReportTargetUser", fields: [targetUserId], references: [id], onDelete: SetNull)
+  case       ModerationCase? @relation(fields: [caseId], references: [id], onDelete: SetNull)
+
+  @@unique([reporterId, targetType, targetId])
+  @@index([status, createdAt(sort: Desc)])
+  @@index([targetType, targetId])
+  @@index([caseId])
+  @@map("reports")
+}
+
+/// One open case per target. Reports and automated checks attach to it.
+model ModerationCase {
+  id             String           @id @default(uuid(7)) @db.Uuid
+  targetType     ReportTargetType @map("target_type")
+  targetId       String           @map("target_id") @db.Uuid
+  targetUserId   String?          @map("target_user_id") @db.Uuid
+  source         CaseSource       @default(USER_REPORT)
+  status         CaseStatus       @default(QUEUED)
+  /// Higher = review sooner. Derived from reason severity, volume, auto score.
+  priority       Int              @default(0)
+  reportCount    Int              @default(0) @map("report_count")
+  /// 0..1 score from the automated rule engine.
+  autoScore      Float            @default(0) @map("auto_score")
+  /// Rule hits: [{ ruleId, name, action, severity, detail }]
+  autoFlags      Json             @default("[]") @map("auto_flags")
+  autoCheckedAt  DateTime?        @map("auto_checked_at")
+  /// Snapshot of the content at report time, so reviewers see what was reported.
+  snapshot       Json             @default("{}")
+  /// "<type>:<id>" while the case is open; NULL once closed (allows re-opening).
+  openKey        String?          @unique @map("open_key")
+  assignedToId   String?          @map("assigned_to_id") @db.Uuid
+  decision       CaseDecision?
+  decisionReason String?          @map("decision_reason")
+  decidedById    String?          @map("decided_by_id") @db.Uuid
+  decidedAt      DateTime?        @map("decided_at")
+  createdAt      DateTime         @default(now()) @map("created_at")
+  updatedAt      DateTime         @updatedAt @map("updated_at")
+
+  targetUser User?              @relation("CaseTargetUser", fields: [targetUserId], references: [id], onDelete: SetNull)
+  assignedTo AdminUser?         @relation("CaseAssignee", fields: [assignedToId], references: [id], onDelete: SetNull)
+  decidedBy  AdminUser?         @relation("CaseDecider", fields: [decidedById], references: [id], onDelete: SetNull)
+  reports    Report[]
+  actions    ModerationAction[]
+
+  @@index([status, priority(sort: Desc), createdAt])
+  @@index([targetType, targetId])
+  @@index([targetUserId])
+  @@map("moderation_cases")
+}
+
+model ModerationAction {
+  id            String               @id @default(uuid(7)) @db.Uuid
+  caseId        String?              @map("case_id") @db.Uuid
+  targetUserId  String?              @map("target_user_id") @db.Uuid
+  type          ModerationActionType
+  reason        String
+  performedById String?              @map("performed_by_id") @db.Uuid
+  expiresAt     DateTime?            @map("expires_at")
+  metadata      Json                 @default("{}")
+  createdAt     DateTime             @default(now()) @map("created_at")
+
+  case         ModerationCase?   @relation(fields: [caseId], references: [id], onDelete: SetNull)
+  targetUser   User?             @relation("ActionTargetUser", fields: [targetUserId], references: [id], onDelete: SetNull)
+  performedBy  AdminUser?        @relation(fields: [performedById], references: [id], onDelete: SetNull)
+  suspension   Suspension?
+  restrictions UserRestriction[]
+
+  @@index([targetUserId, createdAt(sort: Desc)])
+  @@index([caseId])
+  @@index([type, createdAt(sort: Desc)])
+  @@map("moderation_actions")
+}
+
+model Suspension {
+  id         String         @id @default(uuid(7)) @db.Uuid
+  userId     String         @map("user_id") @db.Uuid
+  type       SuspensionType
+  reason     String
+  actionId   String?        @unique @map("action_id") @db.Uuid
+  startsAt   DateTime       @default(now()) @map("starts_at")
+  /// NULL for permanent suspensions and bans.
+  endsAt     DateTime?      @map("ends_at")
+  liftedAt   DateTime?      @map("lifted_at")
+  liftedById String?        @map("lifted_by_id") @db.Uuid
+  createdAt  DateTime       @default(now()) @map("created_at")
+
+  user     User              @relation(fields: [userId], references: [id], onDelete: Cascade)
+  action   ModerationAction? @relation(fields: [actionId], references: [id], onDelete: SetNull)
+  liftedBy AdminUser?        @relation(fields: [liftedById], references: [id], onDelete: SetNull)
+
+  @@index([userId, liftedAt])
+  @@index([endsAt, liftedAt])
+  @@map("suspensions")
+}
+
+/// Time-boxed capability limits that stop short of suspension.
+model UserRestriction {
+  id        String          @id @default(uuid(7)) @db.Uuid
+  userId    String          @map("user_id") @db.Uuid
+  type      RestrictionType
+  reason    String
+  actionId  String?         @map("action_id") @db.Uuid
+  expiresAt DateTime?       @map("expires_at")
+  liftedAt  DateTime?       @map("lifted_at")
+  createdAt DateTime        @default(now()) @map("created_at")
+
+  user   User              @relation(fields: [userId], references: [id], onDelete: Cascade)
+  action ModerationAction? @relation(fields: [actionId], references: [id], onDelete: SetNull)
+
+  @@index([userId, type, liftedAt])
+  @@map("user_restrictions")
+}
+
+/// Configurable automated checks, editable from the admin panel.
+model ModerationRule {
+  id          String     @id @default(uuid(7)) @db.Uuid
+  name        String     @unique
+  description String     @default("")
+  type        RuleType
+  /// Shape depends on `type`; validated by packages/moderation.
+  config      Json       @default("{}")
+  action      RuleAction @default(FLAG)
+  /// 1 (low) .. 5 (critical)
+  severity    Int        @default(1)
+  /// Content kinds the rule applies to: POST, COMMENT, MESSAGE, PROFILE.
+  appliesTo   String[]   @default(["POST", "COMMENT"]) @map("applies_to")
+  enabled     Boolean    @default(true)
+  createdAt   DateTime   @default(now()) @map("created_at")
+  updatedAt   DateTime   @updatedAt @map("updated_at")
+
+  @@index([enabled])
+  @@map("moderation_rules")
+}
+
+// ============================================================================
+// Administration, audit, analytics
+// ============================================================================
+
+/// Staff access. Roles live here, never on `users`, and are re-read from the
+/// database on every privileged request.
+model AdminUser {
+  id           String    @id @default(uuid(7)) @db.Uuid
+  userId       String    @unique @map("user_id") @db.Uuid
+  role         AdminRole
+  isActive     Boolean   @default(true) @map("is_active")
+  createdById  String?   @map("created_by_id") @db.Uuid
+  lastActiveAt DateTime? @map("last_active_at")
+  createdAt    DateTime  @default(now()) @map("created_at")
+  updatedAt    DateTime  @updatedAt @map("updated_at")
+
+  user          User               @relation("AdminAccount", fields: [userId], references: [id], onDelete: Cascade)
+  casesAssigned ModerationCase[]   @relation("CaseAssignee")
+  casesDecided  ModerationCase[]   @relation("CaseDecider")
+  actions       ModerationAction[]
+  liftedSusp    Suspension[]
+
+  @@map("admin_users")
+}
+
+/// Append-only record of privileged and security-relevant actions.
+model AuditLog {
+  id         String         @id @default(uuid(7)) @db.Uuid
+  actorType  AuditActorType @map("actor_type")
+  /// users.id of the actor. Not a foreign key: the trail outlives the account.
+  actorId    String?        @map("actor_id") @db.Uuid
+  action     String
+  entityType String?        @map("entity_type")
+  entityId   String?        @map("entity_id")
+  metadata   Json           @default("{}")
+  ip         String?
+  userAgent  String?        @map("user_agent")
+  requestId  String?        @map("request_id")
+  createdAt  DateTime       @default(now()) @map("created_at")
+
+  @@index([createdAt(sort: Desc)])
+  @@index([actorId, createdAt(sort: Desc)])
+  @@index([action, createdAt(sort: Desc)])
+  @@index([entityType, entityId])
+  @@map("audit_logs")
+}
+
+/// Runtime-tunable settings surfaced in Admin -> Configuration.
+model SystemConfig {
+  key         String   @id
+  value       Json
+  description String   @default("")
+  updatedById String?  @map("updated_by_id") @db.Uuid
+  updatedAt   DateTime @updatedAt @map("updated_at")
+
+  @@map("system_config")
+}
+
+/// Product analytics. No IPs, no content, no contact details; `properties`
+/// is restricted to an allow-list of non-identifying keys.
+model AnalyticsEvent {
+  id         BigInt   @id @default(autoincrement())
+  name       String
+  /// Not a foreign key: nulled by the account-deletion job.
+  userId     String?  @map("user_id") @db.Uuid
+  properties Json     @default("{}")
+  createdAt  DateTime @default(now()) @map("created_at")
+
+  @@index([name, createdAt])
+  @@index([createdAt])
+  @@index([userId, createdAt])
+  @@map("analytics_events")
+}
+
+/// Daily rollups computed by the worker; what the admin dashboards read.
+model AnalyticsDaily {
+  date   DateTime @db.Date
+  metric String
+  value  Float
+
+  @@id([date, metric])
+  @@index([metric, date])
+  @@map("analytics_daily")
+}

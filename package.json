@@ -1,0 +1,71 @@
+{
+  "name": "real-social-platform",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "REAL — a trusted social network for India. Modular monolith: web, api, worker.",
+  "engines": {
+    "node": ">=22"
+  },
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ],
+  "scripts": {
+    "setup": "node scripts/setup.mjs",
+    "dev": "concurrently -k -n api,worker,web -c blue,magenta,green \"npm:dev:api\" \"npm:dev:worker\" \"npm:dev:web\"",
+    "dev:api": "npm run dev -w @app/api",
+    "dev:worker": "npm run dev -w @app/worker",
+    "dev:web": "npm run dev -w @app/web",
+    "services:up": "docker compose up -d postgres redis minio minio-init mailpit",
+    "services:down": "docker compose down",
+    "services:native": "bash scripts/native-services.sh",
+    "db:generate": "npm run generate -w @app/database",
+    "db:migrate": "npm run migrate:deploy -w @app/database",
+    "db:migrate:dev": "npm run migrate:dev -w @app/database",
+    "db:seed": "npm run seed -w @app/database --",
+    "db:reset": "npm run reset -w @app/database",
+    "storage:init": "tsx scripts/init-storage.ts",
+    "admin:grant": "tsx scripts/grant-admin.ts",
+    "college:setup": "tsx scripts/setup-college.ts",
+    "docs:api": "tsx scripts/generate-api-docs.ts",
+    "brand:assets": "tsx scripts/generate-brand-assets.ts",
+    "typecheck": "npm run typecheck --workspaces --if-present",
+    "lint": "npm run typecheck",
+    "test": "vitest run",
+    "test:unit": "vitest run --project unit",
+    "test:integration": "vitest run --project integration",
+    "test:e2e": "playwright test",
+    "e2e:stack": "tsx e2e/support/stack.ts",
+    "build": "npm run build -w @app/api && npm run build -w @app/worker && npm run build -w @app/web",
+    "start:api": "npm run start -w @app/api",
+    "start:worker": "npm run start -w @app/worker",
+    "start:web": "npm run start -w @app/web"
+  },
+  "overrides": {
+    "deepmerge-ts": "8.0.2",
+    "postcss": "8.5.28"
+  },
+  "devDependencies": {
+    "@axe-core/playwright": "^4.13.0",
+    "@playwright/test": "^1.63.0",
+    "@types/node": "^22.18.0",
+    "concurrently": "^9.2.1",
+    "dotenv": "^17.2.3",
+    "sharp": "^0.35.5",
+    "tsx": "^4.23.15",
+    "typescript": "~5.9.3",
+    "vitest": "^3.2.4"
+  },
+  "allowScripts": {
+    "prisma": true,
+    "@prisma/client": true,
+    "@prisma/engines": true,
+    "esbuild": true,
+    "msgpackr-extract": false
+  },
+  "dependencies": {
+    "react": "19.2.3",
+    "react-dom": "19.2.3"
+  }
+}
